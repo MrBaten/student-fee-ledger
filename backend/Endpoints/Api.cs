@@ -62,7 +62,7 @@ public static class ApiEndpoints
                     "INSERT INTO branches (id, name, receipt_branch_code) VALUES (@id, @name, @code) RETURNING created_at", conn, tx))
                 {
                     P(cmd, "id", id); P(cmd, "name", req.Name.Trim()); P(cmd, "code", code);
-                    created = (DateTimeOffset)(await cmd.ExecuteScalarAsync())!;
+                    created = ToDTO(await cmd.ExecuteScalarAsync());
                 }
                 await using (var cmd = new NpgsqlCommand(
                     "INSERT INTO branch_receipt_counters (branch_id, last_seq) VALUES (@id, 0)", conn, tx))
@@ -118,7 +118,7 @@ public static class ApiEndpoints
                     "INSERT INTO programs (id, name) VALUES (@id, @name) RETURNING created_at", conn, tx))
                 {
                     P(cmd, "id", programId); P(cmd, "name", req.Name.Trim());
-                    programCreated = (DateTimeOffset)(await cmd.ExecuteScalarAsync())!;
+                    programCreated = ToDTO(await cmd.ExecuteScalarAsync());
                 }
                 var courses = new List<CourseResponse>();
                 foreach (var c in req.Courses)
@@ -129,7 +129,7 @@ public static class ApiEndpoints
                         "INSERT INTO courses (id, program_id, name, current_fee) VALUES (@id, @pid, @name, @fee) RETURNING created_at", conn, tx))
                     {
                         P(cmd, "id", courseId); P(cmd, "pid", programId); P(cmd, "name", c.Name!.Trim()); P(cmd, "fee", c.Fee);
-                        courseCreated = (DateTimeOffset)(await cmd.ExecuteScalarAsync())!;
+                        courseCreated = ToDTO(await cmd.ExecuteScalarAsync());
                     }
                     courses.Add(new CourseResponse(courseId, programId, c.Name.Trim(), c.Fee, courseCreated));
                 }
@@ -257,7 +257,7 @@ public static class ApiEndpoints
                     P(cmd, "id", studentId); P(cmd, "bid", req.BranchId.Value); P(cmd, "pid", req.ProgramId.Value);
                     P(cmd, "name", req.Name.Trim()); P(cmd, "mobile", mobile); P(cmd, "disc", req.DiscountPercent.Value);
                     P(cmd, "fee", totalFee); P(cmd, "discount", discount); P(cmd, "payable", payable);
-                    created = (DateTimeOffset)(await cmd.ExecuteScalarAsync())!;
+                    created = ToDTO(await cmd.ExecuteScalarAsync());
                 }
                 // Snapshot: later course-fee changes never affect this student.
                 var studentCourses = new List<StudentCourseResponse>();
@@ -295,16 +295,16 @@ public static class ApiEndpoints
         });
 
         // ---------- 7. GET /students ----------
-        app.MapGet("/students", async (string? search, Guid? branchId, Guid? programId, int limit = 100, int offset = 0, NpgsqlDataSource ds) =>
+        app.MapGet("/students", async (NpgsqlDataSource ds, string? search, Guid? branchId, Guid? programId, int limit = 100, int offset = 0) =>
         {
             if (limit is < 1 or > 500) return Err(400, "validation_error", "limit must be 1-500.");
             if (offset < 0) return Err(400, "validation_error", "offset cannot be negative.");
             var sql = @"SELECT s.id, s.branch_id, s.program_id, s.name, s.mobile, s.discount_percent,
                 s.total_fee, s.total_discount, s.total_payable, s.created_at,
                 COALESCE((SELECT SUM(amount) FROM payments WHERE student_id = s.id AND status = 'ACTIVE'), 0) AS total_paid
-                FROM students s WHERE (@search IS NULL OR s.name ILIKE @pattern OR s.mobile ILIKE @pattern)
-                AND (@branchId IS NULL OR s.branch_id = @branchId)
-                AND (@programId IS NULL OR s.program_id = @programId)
+                FROM students s WHERE (@search::text IS NULL OR s.name ILIKE @pattern OR s.mobile ILIKE @pattern)
+                AND (@branchId::uuid IS NULL OR s.branch_id = @branchId)
+                AND (@programId::uuid IS NULL OR s.program_id = @programId)
                 ORDER BY s.created_at DESC LIMIT @limit OFFSET @offset";
             var list = new List<StudentListItem>();
             await using var conn = await ds.OpenConnectionAsync();
@@ -565,11 +565,18 @@ public static class ApiEndpoints
     private static string S(NpgsqlDataReader r, string name) => r.GetString(r.GetOrdinal(name));
     private static long L(NpgsqlDataReader r, string name) => r.GetInt64(r.GetOrdinal(name));
     private static decimal Dec(NpgsqlDataReader r, string name) => r.GetDecimal(r.GetOrdinal(name));
-    private static DateTimeOffset DT(NpgsqlDataReader r, string name) => r.GetFieldValue<DateTimeOffset>(r.GetOrdinal(name));
+    // Npgsql returns timestamptz as DateTime (Utc), not DateTimeOffset — convert explicitly.
+    private static DateTimeOffset ToDTO(object? v) => v switch
+    {
+        DateTimeOffset dto => dto,
+        DateTime dt => new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc)),
+        _ => throw new InvalidCastException($"Cannot convert {(v?.GetType().Name ?? "null")} to DateTimeOffset."),
+    };
+    private static DateTimeOffset DT(NpgsqlDataReader r, string name) => ToDTO(r.GetValue(r.GetOrdinal(name)));
     private static DateTimeOffset? DTN(NpgsqlDataReader r, string name)
     {
         int i = r.GetOrdinal(name);
-        return r.IsDBNull(i) ? null : r.GetFieldValue<DateTimeOffset>(i);
+        return r.IsDBNull(i) ? null : ToDTO(r.GetValue(i));
     }
     private static string? SN(NpgsqlDataReader r, string name)
     {
